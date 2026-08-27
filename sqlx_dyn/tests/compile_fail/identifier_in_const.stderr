@@ -1,0 +1,7 @@
+error[E0015]: cannot call non-const associated function `SqlFragment::identifier` in constants
+  --> tests/compile_fail/identifier_in_const.rs:10:29
+   |
+10 | const SCHEMA: SqlFragment = SqlFragment::identifier("workspace").unwrap();
+   |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: calls in constants are limited to constant functions, tuple structs and tuple variants

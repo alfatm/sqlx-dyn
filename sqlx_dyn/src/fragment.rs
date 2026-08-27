@@ -5,8 +5,9 @@
 //! requires the expression to implement [`SqlFragmentLike`], which is sealed and
 //! deliberately *not* implemented for `String`, `&str` or any `Display` type.
 //!
-//! Fragments hold a `Cow<'static, str>`: static ones borrow and never allocate;
-//! this crate leaks nothing.
+//! Fragments hold a `Cow<'static, str>`: static ones borrow and never allocate.
+//! [`SqlFragment::identifier`] is the one that allocates, to add its quotes.
+//! This crate leaks nothing.
 
 use std::borrow::Cow;
 
@@ -19,13 +20,17 @@ use std::borrow::Cow;
 /// ```
 ///
 /// Build one via [`sql_fragment!`](crate::sql_fragment) or
-/// [`SqlFragment::new`]; both require a `&'static str`. Neither constructor
-/// accepts a runtime `String`, so a fragment cannot accidentally carry user
-/// input.
+/// [`SqlFragment::new`]; both require a `&'static str`, so neither can
+/// accidentally carry user input.
 ///
-/// It can still carry it deliberately: `str::leak` turns a `String` into a
-/// `&'static str` in safe code. That is an intentional act, not a typo, and it
-/// is a boundary this type marks rather than enforces.
+/// [`SqlFragment::identifier`] is the one constructor that takes a runtime
+/// string. It is not an exception to the model: it accepts only a bare
+/// identifier and emits it quoted, so what it produces cannot be anything but
+/// one name. A rejected name returns `None` rather than reaching SQL.
+///
+/// A runtime string can still be carried deliberately: `str::leak` turns a
+/// `String` into a `&'static str` in safe code. That is an intentional act, not
+/// a typo, and it is a boundary this type marks rather than enforces.
 ///
 /// Static fragments borrow and do not allocate; [`SqlFragment::new`] is
 /// `const`.
@@ -60,6 +65,80 @@ impl SqlFragment {
     /// applies to both.
     pub const fn new(sql: &'static str) -> Self {
         Self(Cow::Borrowed(sql))
+    }
+
+    /// A quoted identifier from a runtime name — a schema, table or column whose
+    /// name is only known while running.
+    ///
+    /// The one constructor that takes a runtime string, and the only one that
+    /// *validates* rather than trusting the caller. Returns `None` for a name
+    /// that is not a bare identifier, so a rejected name cannot reach SQL text.
+    ///
+    /// # Why this is safe where a plain `String` is not
+    ///
+    /// The output is always `"name"` — quoted, with the name checked first. That
+    /// is what makes it satisfy, by construction, every rule
+    /// [`sql_fragment!`](crate::sql_fragment) checks on a literal fragment:
+    ///
+    /// | Rule | Why it holds here |
+    /// |---|---|
+    /// | no unterminated `/*` | `/` and `*` are not accepted characters |
+    /// | no unclosed quote | `"` is rejected, so the pair added here is balanced |
+    /// | contributes SQL | an empty name is rejected |
+    /// | no leading `AND`/`OR` | the text starts with `"` |
+    /// | brackets balance | brackets are not accepted characters |
+    ///
+    /// Rejecting `"` is the load-bearing part: it is what stops a name from
+    /// closing the quoting added around it and continuing as SQL. PostgreSQL
+    /// spells an embedded quote `""`, and this deliberately does not accept that
+    /// escape — a name needing it is not a name this is for.
+    ///
+    /// # Accepted
+    ///
+    /// ASCII letters, digits, `_` and `-`, and at most 63 bytes — PostgreSQL's
+    /// `NAMEDATALEN - 1`. A longer name is rejected rather than passed on,
+    /// because the server truncates silently and the query would then name a
+    /// different object than the caller wrote.
+    ///
+    /// `-` is accepted because quoted identifiers admit it, which is what lets a
+    /// name like `workspace-<uuid>` be used as written. Unquoted it would parse
+    /// as subtraction; that is precisely why the quotes are not optional.
+    ///
+    /// Note this is deliberately narrower than PostgreSQL allows: no leading
+    /// digit rule to worry about (quoting removes it), but also no `.` — a
+    /// qualified name is two identifiers, so build it as two fragments or write
+    /// the dot in the template.
+    ///
+    /// # What this does not decide
+    ///
+    /// This is a check on *syntax*, not on *authority*. A name that passes is
+    /// well-formed; it is not thereby a name the caller is entitled to read. An
+    /// attacker-chosen `other_tenant` is a valid identifier and produces valid
+    /// SQL naming the wrong schema. Whether a given name may be used stays the
+    /// caller's decision — check it against what the request is allowed to
+    /// reach, then pass it here.
+    ///
+    /// ```
+    /// use sqlx_dyn::SqlFragment;
+    ///
+    /// let schema = SqlFragment::identifier("workspace-42").expect("a valid name");
+    /// assert_eq!(schema.as_str(), "\"workspace-42\"");
+    ///
+    /// // A name that would break out of its own quoting is refused.
+    /// assert!(SqlFragment::identifier("a\"; DROP TABLE t --").is_none());
+    /// assert!(SqlFragment::identifier("").is_none());
+    /// assert!(SqlFragment::identifier("public.record").is_none());
+    /// ```
+    pub fn identifier(name: &str) -> Option<Self> {
+        const MAX_LEN: usize = 63;
+
+        let valid = !name.is_empty()
+            && name.len() <= MAX_LEN
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+
+        valid.then(|| Self(Cow::Owned(format!("\"{name}\""))))
     }
 
     pub fn as_str(&self) -> &str {
@@ -122,6 +201,92 @@ mod tests {
         let pick = |newest: bool| if newest { A } else { B };
         assert_eq!(pick(true).as_str(), "created_at DESC");
         assert_eq!(pick(false).as_str(), "name ASC");
+    }
+
+    #[test]
+    fn identifier_quotes_a_valid_name() {
+        // `a--b` and `a-b` included on purpose: inside `"..."` a `-` is name
+        // text, and so is a `--`. The closing quote is the only terminator, which
+        // is why rejecting `"` is what makes the rest of these harmless.
+        for name in [
+            "record",
+            "workspace-42",
+            "a_b-C9",
+            "_x",
+            "9",
+            "a--b",
+            "a-b",
+            &"a".repeat(63),
+        ] {
+            let f = SqlFragment::identifier(name).expect("a valid identifier");
+            assert_eq!(f.as_str(), format!("\"{name}\""));
+        }
+    }
+
+    /// The rule the quoting rests on: a name that could close the quotes added
+    /// around it, or end the statement, or open a comment, never becomes a
+    /// fragment. Same payload list as `tests/injection.rs` uses for binds.
+    #[test]
+    fn identifier_rejects_anything_that_is_not_a_bare_name() {
+        for name in [
+            "",
+            "a\"",
+            "\"",
+            "a\"; DROP TABLE t --",
+            "a\"\"b",
+            "public.record",
+            "a b",
+            "a;b",
+            "a'b",
+            "a/*b",
+            "a*/b",
+            "a)b",
+            "a(b",
+            "a[b",
+            "$tag$",
+            "a\0b",
+            "a\nb",
+            "тест",
+            "a\\b",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                SqlFragment::identifier(name).is_none(),
+                "accepted a name it must reject: {name:?}"
+            );
+        }
+    }
+
+    /// Whatever it accepts is one quoted name and nothing else: exactly two
+    /// quotes, both at the ends. That is the property the template scanner's
+    /// rules are satisfied by, so it is asserted rather than assumed.
+    #[test]
+    fn identifier_output_is_always_one_quoted_name() {
+        for name in [
+            "record",
+            "workspace-00000000-0000-0000-0000-000000000000",
+            "_",
+        ] {
+            let sql = SqlFragment::identifier(name).expect("a valid identifier");
+            let sql = sql.as_str();
+            assert_eq!(sql.matches('"').count(), 2, "not exactly two quotes: {sql}");
+            assert!(
+                sql.starts_with('"') && sql.ends_with('"'),
+                "unquoted: {sql}"
+            );
+            assert!(!sql.is_empty());
+            // The rules `sql_fragment!` enforces on a literal fragment.
+            assert!(!sql.contains("/*") && !sql.contains("--"));
+            assert!(!sql.contains('(') && !sql.contains(')'));
+            let upper = sql.to_uppercase();
+            assert!(!upper.starts_with("AND") && !upper.starts_with("OR"));
+        }
+    }
+
+    #[test]
+    fn identifier_allocates_because_it_quotes() {
+        let f = SqlFragment::identifier("record").expect("a valid identifier");
+        assert!(matches!(f.0, Cow::Owned(_)));
     }
 
     #[test]

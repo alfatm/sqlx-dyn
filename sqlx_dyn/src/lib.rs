@@ -42,8 +42,9 @@
 //! `#{expr}` **is** SQL text, which is why it is restricted to
 //! [`SqlFragmentLike`]. That trait is **sealed** — implemented for
 //! [`SqlFragment`] and references to it, and impossible to implement
-//! downstream — and a [`SqlFragment`] can only be built from a `&'static str`.
-//! Hence `#{user_input}` does not compile:
+//! downstream — and a [`SqlFragment`] is built either from a `&'static str` or,
+//! for a name known only at runtime, through the checked
+//! [`SqlFragment::identifier`]. Hence `#{user_input}` does not compile:
 //!
 //! ```compile_fail
 //! # use sqlx_dyn::query;
@@ -51,11 +52,38 @@
 //! query!("SELECT * FROM users WHERE #{filter}");
 //! ```
 //!
+//! ## Runtime identifiers
+//!
+//! A schema, table or column name cannot be a bind parameter — PostgreSQL takes
+//! an identifier there, not a value — so a query over a runtime-chosen schema
+//! needs that name in the SQL text. [`SqlFragment::identifier`] is the way:
+//! it accepts only a bare name and emits it quoted, and returns `None` for
+//! anything else.
+//!
+//! ```
+//! # use sqlx_dyn::{query, SqlFragment};
+//! let schema = SqlFragment::identifier("workspace-42").expect("a valid name");
+//! let id: i64 = 7;
+//! let q = query!("SELECT data FROM #{schema}.record WHERE _id = ${id}");
+//! assert_eq!(q.sql(), "SELECT data FROM \"workspace-42\".record WHERE _id = $1");
+//! ```
+//!
+//! This is a check, not an assertion: the name is validated, and what comes out
+//! is one quoted identifier — which is why it satisfies the same rules
+//! [`sql_fragment!`] enforces on a literal fragment. See that method's
+//! documentation for the rule-by-rule argument.
+//!
 //! ## What this guarantees and what it does not
 //!
 //! The *accidental* path is ruled out: there is no coercion, no `From` impl, no
 //! blanket impl via `Display` and no downstream implementation through which a
 //! runtime string could reach SQL text without the author saying so explicitly.
+//!
+//! [`SqlFragment::identifier`] takes a runtime string but is not one of those
+//! paths: it rejects what it cannot prove is a single name. What it does not do
+//! is decide *authority* — a well-formed name is not thereby a name the caller
+//! may read, so an attacker-chosen schema must still be checked against what the
+//! request is allowed to reach.
 //!
 //! Two deliberate paths remain, by design:
 //!

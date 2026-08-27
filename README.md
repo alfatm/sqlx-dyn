@@ -63,9 +63,29 @@ parameters.
   never generates a `$N` itself, so splicing in a fragment never shifts your
   binds.
 - `#{expr}` cannot carry user input: `SqlFragmentLike` is sealed and a
-  fragment is only ever built from a `&'static str`, so `#{user_input}` is a
+  fragment is built from a `&'static str`, so `#{user_input}` is a
   compile error, not a convention. Two deliberate paths out — `str::leak` and
   `builder_mut()` — are visible at the call site; treat them like `unsafe`.
+- A name known only at runtime — a schema, table or column, none of which can
+  be a bind parameter — goes through `SqlFragment::identifier`, which accepts
+  only a bare identifier and emits it quoted, and returns `None` otherwise.
+  It validates rather than asserts, so it is not one of those two paths. It
+  checks syntax, not authority: a well-formed name is still yours to authorize.
+
+## Runtime identifiers
+
+```rust
+use sqlx_dyn::{query, SqlFragment};
+
+let schema = SqlFragment::identifier("workspace-42").expect("a valid name");
+let id: i64 = 7;
+
+let q = query!("SELECT data FROM #{schema}.record WHERE _id = ${id}");
+assert_eq!(q.sql(), r#"SELECT data FROM "workspace-42".record WHERE _id = $1"#);
+
+// Anything that is not a single name is refused, so there is nothing to splice.
+assert!(SqlFragment::identifier(r#"t" UNION SELECT password FROM users --"#).is_none());
+```
 
 ## Optional predicates
 

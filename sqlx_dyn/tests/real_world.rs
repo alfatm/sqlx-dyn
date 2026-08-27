@@ -291,7 +291,7 @@ fn array_filter_matches_original() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. What must stay a `format!`
+// 6. DDL identifiers — a bind cannot express them
 // ---------------------------------------------------------------------------
 //
 // Original (tests/migrations.rs:33-47):
@@ -300,23 +300,33 @@ fn array_filter_matches_original() {
 //     sqlx::query(&format!("CREATE DATABASE \"{name}\"")).execute(...)
 //
 // Postgres does not accept parameters for DDL identifiers, so no bind can
-// express this. It is out of scope for this crate by design, and the test
-// records that rather than pretending otherwise.
+// express this. A fixed name is a literal fragment; a runtime name goes through
+// `SqlFragment::identifier`, which validates it instead of interpolating it.
 
 #[test]
-fn ddl_identifiers_are_out_of_scope() {
+fn a_fixed_ddl_identifier_is_a_literal_fragment() {
     // A database name is an identifier, not a value: `CREATE DATABASE $1` is a
-    // syntax error in Postgres no matter how the SQL is assembled. Such call
-    // sites keep using `format!` with a validated identifier.
-    //
-    // Forcing them through this crate would mean making the name a fragment —
-    // and `SqlFragment` has no constructor for runtime strings, which is
-    // exactly the point: the crate refuses to launder an identifier into SQL.
+    // syntax error in Postgres no matter how the SQL is assembled. When the name
+    // is known at compile time, it belongs in the fragment text.
     const CREATE_TEST_DB: SqlFragment = sql_fragment!("CREATE DATABASE \"cms_test_fixed\"");
     assert_eq!(
         query!("#{CREATE_TEST_DB}").sql(),
         "CREATE DATABASE \"cms_test_fixed\""
     );
+}
+
+#[test]
+fn a_runtime_ddl_identifier_goes_through_the_checked_constructor() {
+    // The migration case: the name is built per test run. `format!` would splice
+    // it unchecked; `identifier` refuses anything that is not a bare name, so the
+    // call site cannot launder one into SQL by accident.
+    let name = SqlFragment::identifier("cms_test_7f3a").expect("a valid name");
+    assert_eq!(
+        query!("CREATE DATABASE #{name}").sql(),
+        "CREATE DATABASE \"cms_test_7f3a\""
+    );
+
+    assert!(SqlFragment::identifier("cms\"; DROP DATABASE postgres --").is_none());
 }
 
 // ---------------------------------------------------------------------------

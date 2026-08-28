@@ -221,7 +221,7 @@ The full rules, with examples, live in the [API reference](#documentation).
 
 ```toml
 [dependencies]
-sqlx_dyn = "0.2.1"
+sqlx_dyn = "0.3.0"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 

@@ -559,6 +559,7 @@ fn representative_templates_are_valid_postgresql() {
         let none: Option<i32> = None;
         let some: Option<i32> = Some(1);
         let n64: Option<i64> = Some(1);
+        let some_text: Option<&str> = Some("a%");
 
         // Each entry is a template rendered in the shape a caller would get;
         // `PREPARE` makes the server parse and plan it.
@@ -576,6 +577,10 @@ fn representative_templates_are_valid_postgresql() {
             .sql(),
             query!("SELECT id FROM users WHERE external_id = ${?none}::uuid").sql(),
             query!("SELECT id FROM users WHERE name LIKE ${?none} || '%'").sql(),
+            // A word operator written flush against the marker: the server
+            // rejects `LIKE$1`, so the macro has to supply the space.
+            query!("SELECT id FROM users WHERE name LIKE${?some_text}").sql(),
+            query!("SELECT id FROM users WHERE name NOT ILIKE${?some_text}").sql(),
             query!("SELECT id FROM users WHERE lower(name) = ${?none}").sql(),
             query!("SELECT id FROM users WHERE age <> ${?none} OR age > ${?some}").sql(),
             query!(

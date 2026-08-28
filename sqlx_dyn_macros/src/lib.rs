@@ -166,6 +166,76 @@ pub fn sql_fragment(input: TokenStream) -> TokenStream {
     quote! { ::sqlx_dyn::SqlFragment::new(#lit) }.into()
 }
 
+/// `sql_buf!("a = ${x} AND b > ${y}")`
+///
+/// Expands to a `SqlBuf` composed from the template: the literal text becomes
+/// the segments, and each `${expr}` becomes one bound value, in source order.
+/// The buffer is a *piece* of a statement, not a marker: nothing lexical is
+/// checked here, because a piece may deliberately be partial SQL — an opening
+/// bracket, half of a clause — that only the finished composition can justify.
+/// `SqlBuf::seal` runs the checks on the whole, and the whole must balance on
+/// its own: a bracket a piece opens must be closed inside the piece, because
+/// the text the template writes around the `#{...}` marker is not part of the
+/// check.
+///
+/// Every `${expr}` must evaluate to the same bind type `B`; a generator's own
+/// value enum is the usual choice. `#{...}` and `${?...}` are rejected: a piece
+/// carries no fragments and no optional bookkeeping.
+#[proc_macro]
+pub fn sql_buf(input: TokenStream) -> TokenStream {
+    let template = match syn::parse::<LitStr>(input) {
+        Ok(lit) => lit,
+        Err(err) => return err.to_compile_error().into(),
+    };
+    let span = template.span();
+    let parts = match parse_template(&template.value(), span) {
+        Ok(parts) => parts,
+        Err(err) => return syn::Error::new(span, err.message).to_compile_error().into(),
+    };
+
+    let mut statements = Vec::new();
+    for part in &parts {
+        match part {
+            Part::Text(text) => {
+                statements.push(quote! { __sqlx_dyn_buf.push_text(#text); });
+            }
+            Part::Bind(src, span) => match parse_expr(src, *span, "${...}") {
+                Ok(expr) => statements.push(quote! {
+                    __sqlx_dyn_buf.push(::sqlx_dyn::SqlBuf::bind(#expr));
+                }),
+                Err(err) => return err.into(),
+            },
+            Part::Fragment(_, span) => {
+                return syn::Error::new(
+                    *span,
+                    "`#{...}` is not allowed in `sql_buf!`: a buffer is a piece of \
+                     a statement, and a fragment belongs in the query template \
+                     that places the piece.",
+                )
+                .to_compile_error()
+                .into();
+            }
+            Part::OptBind(_) | Part::Joined { .. } => {
+                return syn::Error::new(
+                    span,
+                    "`${?...}` is not allowed in `sql_buf!`: optional-predicate \
+                     bookkeeping belongs to the query template, which knows the \
+                     clause the predicate joins.",
+                )
+                .to_compile_error()
+                .into();
+            }
+        }
+    }
+
+    quote! {{
+        let mut __sqlx_dyn_buf = ::sqlx_dyn::SqlBuf::empty();
+        #(#statements)*
+        __sqlx_dyn_buf
+    }}
+    .into()
+}
+
 struct TypedInput {
     ty: Type,
     template: LitStr,

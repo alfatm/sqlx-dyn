@@ -1,0 +1,7 @@
+error: `${?...}` must have an operand on the left of `>=`, but there is none.
+       `WHERE >= $1` is not a predicate: a value alone, with no column to compare it against, matches no rows.
+       Name the column: `WHERE col >= ${?x}`.
+ --> tests/compile_fail/opt_bare_greater_equal.rs:8:12
+  |
+8 |     query!("SELECT * FROM t WHERE >= ${?v}");
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

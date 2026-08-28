@@ -41,14 +41,14 @@
 //!
 //! `#{expr}` **is** SQL text, which is why it is restricted to
 //! [`SqlFragmentLike`]. That trait is **sealed** — implemented for
-//! [`SqlFragment`], [`SqlParts`] and references to them, and impossible to
-//! implement downstream — and a [`SqlFragment`] is built either from a
-//! `&'static str` or, for a name known only at runtime, through the checked
-//! [`SqlFragment::identifier`]. [`SqlParts`] carries SQL generated while the
-//! query runs and is therefore the deliberate boundary among the three: it
-//! validates that its segments and values pair up, and nothing about the SQL
-//! itself, which does not exist until then. Hence `#{user_input}` does not
-//! compile:
+//! [`SqlFragment`], [`SqlParts`], [`SealedSql`] and references to them, and
+//! impossible to implement downstream — and a [`SqlFragment`] is built either
+//! from a `&'static str` or, for a name known only at runtime, through the
+//! checked [`SqlFragment::identifier`]. [`SqlParts`] and [`SealedSql`] carry
+//! SQL generated while the query runs — the first borrowed, the second owned
+//! and composed through [`SqlBuf`] — and both run the same checks a
+//! [`splice`](DynQuery::splice) runs before anything becomes a marker. Hence
+//! `#{user_input}` does not compile:
 //!
 //! ```compile_fail
 //! # use sqlx_dyn::query;
@@ -248,6 +248,12 @@
 //! );
 //! ```
 //!
+//! The two-statement case is bookkeeping only. sqlx sends queries over the
+//! extended protocol, and PostgreSQL refuses to prepare more than one command
+//! at a time, so a template holding a `;` assembles correct SQL that no
+//! `fetch_*`/`execute` can run — with or without binds. Split it into two
+//! templates.
+//!
 //! Mandatory predicates may sit on either side of an optional one; the joining
 //! keyword comes out right regardless of which parts survived:
 //!
@@ -266,8 +272,10 @@
 //!
 //! Removal is well defined only for a whole top-level predicate, so `${?...}`
 //! must be the right-hand side of a comparison introduced by `WHERE`, `HAVING`,
-//! `AND` or `OR`. Anywhere else is a compile error rather than silently wrong
-//! SQL: this crate does not parse SQL and rejects the cases it cannot justify.
+//! `AND` or `OR`. The comparison itself needs its left operand, so a bare
+//! `WHERE LIKE ${?x}` is refused the same way. Anywhere else is a compile
+//! error rather than silently wrong SQL: this crate does not parse SQL and
+//! rejects the cases it cannot justify.
 //!
 //! Text *after* the marker is taken along when the predicate drops, up to the
 //! end of the predicate: the next top-level `AND`/`OR`, a clause keyword, or the
@@ -546,16 +554,18 @@
 //! PostgreSQL only. No compile-time SQL validation, no schema introspection, no
 //! `DATABASE_URL` at build time. Execution is delegated to sqlx entirely.
 
+mod buf;
 mod fragment;
 mod optional;
 mod query;
 mod splice;
 
+pub use buf::{SealedSql, SqlBuf};
 pub use fragment::{SqlFragment, SqlFragmentLike, SqlParts};
 pub use query::{DynQuery, DynQueryAs, DynQueryScalar};
 pub use splice::{SpliceBind, SpliceError, SpliceMode};
 
-pub use sqlx_dyn_macros::{query, query_as, query_scalar, sql_fragment};
+pub use sqlx_dyn_macros::{query, query_as, query_scalar, sql_buf, sql_fragment};
 
 /// Implementation detail: a re-export so generated code does not require the
 /// caller to have `sqlx` in scope. Not a stable API.

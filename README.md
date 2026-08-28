@@ -59,6 +59,7 @@ parameters.
 | `${?expr}` | optional predicate | `Option<T>`                 | ✅ safe         |
 | `#{expr}`  | SQL text           | `SqlFragment` (sealed)      | ⚠️ SQL text     |
 | `#{expr}`  | SQL text + binds   | `SqlParts` (sealed)         | ⚠️ SQL text     |
+| `#{expr}`  | SQL text + binds   | `SealedSql` (sealed, owned) | ⚠️ SQL text     |
 
 - Parameter numbering (`$1`, `$2`, …) is done by `QueryBuilder`; this crate
   never generates a `$N` itself, so splicing in a fragment never shifts your
@@ -155,6 +156,42 @@ fn build(limit: i64) -> Result<String, SpliceError> {
 so the marker route is not the cheaper one — a segment list that would reach out
 of the marker never becomes one.
 
+`SqlParts` borrows, which fits a generator that already holds its two lists. A
+generator that *composes* — wraps a predicate in `EXISTS (…)`, joins rules with
+`AND`, concatenates clauses — wants ownership, and that is `SqlBuf`: build the
+SQL with the values inline, then `seal` runs the same checks once, in a stated
+`SpliceMode`, and returns a `SealedSql` that a `#{...}` marker accepts:
+
+```rust
+use sqlx_dyn::{query, SpliceBind, SpliceMode, SqlBuf};
+use sqlx::{Postgres, QueryBuilder};
+
+struct Value(i64);
+impl SpliceBind for Value {
+    fn bind_to(&self, b: &mut QueryBuilder<Postgres>) { b.push_bind(self.0); }
+}
+
+fn build() -> Result<String, sqlx_dyn::SpliceError> {
+    let filter = SqlBuf::join(
+        [
+            SqlBuf::concat([SqlBuf::text("n > "), SqlBuf::bind(Value(3))]),
+            SqlBuf::concat([SqlBuf::text("m < "), SqlBuf::bind(Value(9))]),
+        ],
+        " AND ",
+    )
+    .wrap(" AND (", ")")
+    .seal(SpliceMode::Continuation)?;
+
+    Ok(query!("SELECT id FROM t WHERE kind = 'x'#{filter} ORDER BY id").sql())
+}
+// SELECT id FROM t WHERE kind = 'x' AND (n > $1 AND m < $2) ORDER BY id
+```
+
+A piece whose text is known where it is written builds as a template instead:
+`sql_buf!("n > ${Value(3)} AND m < ${Value(9)}")` is the same buffer, with each
+`${expr}` one bound value. Nothing lexical is checked at expansion — a piece may
+deliberately be partial SQL — so `seal` remains the checkpoint.
+
 ## Optional predicates
 
 ```rust
@@ -184,7 +221,7 @@ The full rules, with examples, live in the [API reference](#documentation).
 
 ```toml
 [dependencies]
-sqlx_dyn = "0.1.4"
+sqlx_dyn = "0.2.1"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 ```
 

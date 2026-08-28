@@ -174,8 +174,10 @@ pub trait SqlFragmentLike: sealed::Sealed {
 }
 
 /// Private supertrait: downstream crates cannot name it, so they cannot
-/// implement [`SqlFragmentLike`] either.
-mod sealed {
+/// implement [`SqlFragmentLike`] either. Crate-visible so the other
+/// implementors — [`SealedSql`](crate::SealedSql) — can opt in from their own
+/// module.
+pub(crate) mod sealed {
     pub trait Sealed {}
     impl Sealed for super::SqlFragment {}
     impl<B: super::SpliceBind> Sealed for super::SqlParts<'_, B> {}

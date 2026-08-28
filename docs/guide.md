@@ -140,8 +140,9 @@ query!("SELECT * FROM t WHERE a = ${?missing} AND b IS NULL")
 
 Removal is well defined only for a whole top-level predicate. `${?...}` must be
 the right-hand side of a comparison (`=`, `<>`, `<`, `>`, `<=`, `>=`, `LIKE`,
-`ILIKE`) introduced by `WHERE`, `AND`, or `OR`. Anything else is a compile
-error rather than silently broken SQL.
+`ILIKE`) introduced by `WHERE`, `AND`, or `OR`. The comparison itself needs its
+left operand — `WHERE LIKE ${?x}` and `WHERE = ${?x}` are compile errors.
+Anything else is a compile error rather than silently broken SQL.
 
 ```rust
 query!("SELECT * FROM t WHERE age BETWEEN ${?lo} AND ${?hi}");
@@ -186,8 +187,8 @@ parameter and is never parsed as SQL.
 
 `#{expr}` is SQL text, so it is restricted to `SqlFragmentLike`. That trait is
 sealed. It is implemented for `SqlFragment` and references to it, and cannot be
-implemented downstream. `SqlFragment` is constructible only from a
-`&'static str`, so this does not compile:
+implemented downstream. No conversion turns an arbitrary runtime string into a
+`SqlFragment`, so this does not compile:
 
 ```rust
 let filter: String = request.filter;
@@ -195,8 +196,10 @@ query!("SELECT * FROM users WHERE #{filter}");
 // error: `String` does not implement `SqlFragmentLike`
 ```
 
-There is no `From<String> for SqlFragment` and no safe constructor taking a
-runtime string. Dynamic choices are expressed by selecting among constants.
+There is no `From<String> for SqlFragment`. The general constructors —
+`sql_fragment!` and `SqlFragment::new` — take a `&'static str`, so neither can
+accidentally carry user input. Dynamic choices are expressed by selecting among
+constants.
 
 ```rust
 const ORDER_CREATED: SqlFragment = sql_fragment!("created_at DESC");
@@ -210,9 +213,18 @@ query!("SELECT * FROM users ORDER BY #{order}")
 ```
 
 Internally a fragment is a `Cow<'static, str>`. Static fragments borrow, so
-they allocate nothing and leak nothing. Runtime fragments are out of scope for
-this version. Adding them later would require an explicitly marked
-constructor.
+they allocate nothing and leak nothing.
+
+`SqlFragment::identifier` is the one constructor that accepts a runtime string,
+and the only one that validates rather than trusting the caller. It is not a
+hole in the model: it takes a bare identifier, rejects anything else by
+returning `None`, and emits the name quoted, so what it produces cannot be
+anything but one name. It allocates, to add those quotes.
+
+```rust
+let column = SqlFragment::identifier(&user_supplied)?; // None if not a name
+query!("SELECT * FROM users ORDER BY #{column}")
+```
 
 ### What this guarantees, precisely
 
@@ -225,8 +237,8 @@ unconditionally.
 Two deliberate routes stay open by design.
 
 - `SqlFragment::new(s.leak())`. `str::leak` is safe stable Rust. Closing this
-  route would mean rejecting `&'static str`, the only thing a fragment holds.
-  Being a `const fn`, `new` also cannot run the bracket check that
+  route would mean rejecting `&'static str`, which is what `new` exists to
+  accept. Being a `const fn`, `new` also cannot run the bracket check that
   `sql_fragment!` applies ("Fragments and optional predicates" below). Prefer
   the macro.
 - `builder_mut().push(s)`. `QueryBuilder::push` takes `impl Display`. The
@@ -237,14 +249,27 @@ you would `unsafe`. Untrusted text belongs in `${expr}`.
 
 ## API
 
-| Item                     | Purpose                             |
-| ------------------------ | ----------------------------------- |
-| `query!(sql)`            | untyped; rows as `PgRow`            |
-| `query_as!(T, sql)`      | rows decoded via `T: FromRow`       |
-| `query_scalar!(sql)`     | single column                       |
-| `sql_fragment!(literal)` | `SqlFragment` from a string literal |
-| `SqlFragment`            | the raw-SQL type                    |
-| `SqlFragmentLike`        | its sealed trait                    |
+| Item                      | Purpose                                            |
+| ------------------------- | -------------------------------------------------- |
+| `query!(sql)`             | untyped; rows as `PgRow`                           |
+| `query_as!(T, sql)`       | rows decoded via `T: FromRow`                      |
+| `query_scalar!(sql)`      | single column                                      |
+| `sql_fragment!(literal)`  | `SqlFragment` from a string literal                |
+| `sql_buf!(literal)`       | `SqlBuf` seeded from a string literal              |
+| `SqlFragment`             | the raw-SQL type                                   |
+| `SqlFragment::identifier` | a quoted identifier from a validated runtime name  |
+| `SqlFragmentLike`         | its sealed trait                                   |
+| `DynQuery::splice`        | runtime-generated SQL as segments plus values      |
+| `SqlParts`                | the same pair of lists behind a `#{...}` marker    |
+| `SqlBuf` / `SealedSql`    | owned composition; `seal` runs the checks          |
+| `SpliceBind`              | a value a splice can bind                          |
+| `SpliceMode`              | whether the SQL stands alone or continues a clause |
+| `SpliceError`             | what a rejected splice returns                     |
+
+Runtime-generated SQL — anything neither a `&'static str` fragment nor a single
+bind can carry — goes through the splice route. See "Generated SQL" in the
+[README](../README.md) for the full treatment; the rules it enforces are the
+ones `sql_fragment!` enforces, applied to the concatenation.
 
 ### Fragments and optional predicates
 
@@ -495,7 +520,7 @@ roughly:
     let mut b = QueryBuilder::<Postgres>::new("SELECT * FROM users WHERE id = ");
     b.push_bind(id);
     b.push(" AND ");
-    b.push(SqlFragmentLike::as_sql(&FILTER));
+    SqlFragmentLike::push_to(&FILTER, &mut b);
     DynQuery::new(b)
 }
 ```
@@ -570,7 +595,7 @@ The injection model is tested from both sides:
   needs no daemon:
 
   ```sh
-  cargo test                     # 274 tests, no Docker
+  cargo test                     # 335 tests + 36 doc-tests, no Docker
   cargo test --features e2e      # + 16 tests against a real server
   ```
 

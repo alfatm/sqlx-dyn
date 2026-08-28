@@ -20,4 +20,9 @@ help: the following other types implement trait `SqlFragmentLike`
 ...
    | impl<B: SpliceBind> SqlFragmentLike for SqlParts<'_, B> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlParts<'_, B>`
+   |
+  ::: src/buf.rs
+   |
+   | impl<B: SpliceBind> SqlFragmentLike for SealedSql<B> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SealedSql<B>`
    = note: this error originates in the macro `query` (in Nightly builds, run with -Z macro-backtrace for more info)

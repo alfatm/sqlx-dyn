@@ -19,10 +19,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
 
-      # `cargo fmt --all --check` is not gated here yet: it currently fails on
-      # files predating this workflow (examples/, tests/e2e.rs and others).
-      # Reformatting them is a separate change from the logic fixes this
-      # workflow was added for.
+      # `cargo fmt --all --check` is not gated here yet. The tree is clean as of
+      # v0.2.1 — the backlog the exclusion was added for is gone — so this can
+      # become a `- run:` step whenever someone wants the gate.
       - run: cargo clippy --workspace --all-targets
 
       # trybuild compares against committed .stderr files, which are sensitive

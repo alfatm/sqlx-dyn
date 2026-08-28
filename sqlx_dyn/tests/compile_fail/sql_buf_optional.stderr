@@ -1,0 +1,5 @@
+error: `${?...}` is not allowed in `sql_buf!`: optional-predicate bookkeeping belongs to the query template, which knows the clause the predicate joins.
+ --> tests/compile_fail/sql_buf_optional.rs:7:22
+  |
+7 |     let _ = sql_buf!("WHERE kind = ${?v}");
+  |                      ^^^^^^^^^^^^^^^^^^^^

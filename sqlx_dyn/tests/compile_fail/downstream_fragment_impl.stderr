@@ -18,6 +18,11 @@ help: the following other types implement trait `sqlx_dyn::fragment::sealed::Sea
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlParts<'_, B>`
   |     impl<T: Sealed + ?Sized> Sealed for &T {}
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&T`
+  |
+ ::: src/buf.rs
+  |
+  | impl<B: SpliceBind> sealed::Sealed for SealedSql<B> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SealedSql<B>`
 note: required by a bound in `SqlFragmentLike`
  --> src/fragment.rs
   |
@@ -25,6 +30,7 @@ note: required by a bound in `SqlFragmentLike`
   |                            ^^^^^^^^^^^^^^ required by this bound in `SqlFragmentLike`
   = note: `SqlFragmentLike` is a "sealed trait", because to implement it you also need to implement `sqlx_dyn::fragment::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
+            sqlx_dyn::SealedSql<B>
             sqlx_dyn::SqlFragment
             sqlx_dyn::SqlParts<'_, B>
             &T
@@ -49,6 +55,11 @@ help: the following other types implement trait `sqlx_dyn::fragment::sealed::Sea
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlParts<'_, B>`
    |     impl<T: Sealed + ?Sized> Sealed for &T {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&T`
+   |
+  ::: src/buf.rs
+   |
+   | impl<B: SpliceBind> sealed::Sealed for SealedSql<B> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SealedSql<B>`
 note: required by a bound in `push_to`
   --> src/fragment.rs
    |

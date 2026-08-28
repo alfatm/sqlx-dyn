@@ -884,28 +884,66 @@ fn split_predicate(pending: &str, expr: String, span: Span) -> Result<SplitPredi
         )));
     }
 
-    // The marker must be the predicate's right operand, i.e. the text between
-    // the joiner and the marker must end in a comparison operator. That is what
-    // rejects `BETWEEN ${?lo} AND ${?hi}`: `BETWEEN` needs a second operand, and
-    // removing either half leaves `WHERE age BETWEEN $1` or `WHERE $1`. Symbol
-    // operators need no word boundary; `LIKE`/`ILIKE` do, otherwise a column
-    // named `dislike` would pass the check and emit `WHERE dislike $1`.
+    // The marker must be the predicate's right operand: the text between the
+    // joiner and the marker must end in a comparison operator with a left
+    // operand of its own. `WHERE LIKE${?x}` and `WHERE =${?x}` have none — the
+    // assembled `WHERE LIKE $1` / `WHERE =$1` is a server-side syntax error
+    // the macro should catch. `NOT` is not an operand either, so a bare
+    // `NOT LIKE` is rejected the same way. Symbol operators need no word
+    // boundary; `LIKE`/`ILIKE` do, otherwise a column named `dislike` would
+    // pass the check and emit `WHERE dislike $1`.
     const SYMBOL_OPS: [&str; 7] = ["=", "<>", "!=", "<", ">", "<=", ">="];
     const WORD_OPS: [&str; 2] = ["LIKE", "ILIKE"];
     let body = after_joiner.trim_end();
     // `upper` already upper-cases and blanks literals, so an operator inside a
-    // literal cannot be mistaken for the predicate's own.
+    // literal cannot be mistaken for the predicate's own. The operand
+    // question, in contrast, runs on the raw text: the operand itself may be a
+    // literal — `'p or q' < ${?u}` blanks to spaces, and the spaces are the
+    // operand.
     let body_upper = after_joiner_upper[..body.len()].to_string();
-    let ends_with_symbol = SYMBOL_OPS.iter().any(|op| body_upper.ends_with(op));
-    let ends_with_word = WORD_OPS.iter().any(|op| {
-        body_upper.strip_suffix(op).is_some_and(|head| {
+    let has_operand = |head_raw: &str| {
+        let trimmed = head_raw.trim();
+        !trimmed.is_empty() && trimmed != "NOT"
+    };
+    // The longest operator suffix, so the operand question slices at the
+    // operator's real start. Shorter operators that are themselves suffixes of
+    // a longer one (`=` inside `>=`, `LIKE` inside `ILIKE`) must not be
+    // considered: they would slice the operator in half and read the leftover
+    // half as the left operand, accepting a bare `>=`.
+    let symbol_op = SYMBOL_OPS
+        .iter()
+        .copied()
+        .filter(|op| body_upper.ends_with(op))
+        .max_by_key(|op| op.len());
+    let ends_with_symbol = symbol_op.is_some_and(|op| has_operand(&body[..body.len() - op.len()]));
+    let word_op = WORD_OPS
+        .iter()
+        .copied()
+        .filter(|op| body_upper.ends_with(op))
+        .max_by_key(|op| op.len())
+        .filter(|op| {
+            let head = &body_upper[..body_upper.len() - op.len()];
             head.as_bytes()
                 .last()
-                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-        })
-    });
+                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        });
+    let ends_with_word = word_op.is_some_and(|op| has_operand(&body[..body.len() - op.len()]));
     if !ends_with_symbol && !ends_with_word {
         let operand = body.split_whitespace().last().unwrap_or(body);
+        let bare_operator = SYMBOL_OPS
+            .iter()
+            .chain(WORD_OPS.iter())
+            .any(|op| *op == operand.to_uppercase());
+        if bare_operator {
+            return Err(ParseError::new(format!(
+                "`${{?...}}` must have an operand on the left of `{operand}`, \
+                 but there is none.\n\
+                 `{joiner} {} $1` is not a predicate: a value alone, with no \
+                 column to compare it against, matches no rows.\n\
+                 Name the column: `{joiner} col {operand} ${{?x}}`.",
+                body.trim(),
+            )));
+        }
         return Err(ParseError::new(format!(
             "`${{?...}}` must follow a comparison operator, but follows \
              `{operand}`.\n\
@@ -939,7 +977,18 @@ fn split_predicate(pending: &str, expr: String, span: Span) -> Result<SplitPredi
             joiner: pending[at..at + joiner.len()].to_string(),
             // Normalise the gap after the keyword to a single space, but keep
             // the trailing space before the bind — `name ILIKE ${?x}` needs it.
-            before: format!(" {}", after_joiner.trim_start()),
+            // A word operator written flush against the marker (`name LIKE${?x}`)
+            // has no such space to keep, and `LIKE$1` is a syntax error to the
+            // server, so supply one. Symbol operators need none: `a =$1` parses.
+            before: {
+                let body = after_joiner.trim_start();
+                let gap = if ends_with_word && !body.ends_with(char::is_whitespace) {
+                    " "
+                } else {
+                    ""
+                };
+                format!(" {body}{gap}")
+            },
             after: String::new(),
             span,
         },
@@ -1577,5 +1626,89 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn a_word_operator_without_an_operand_errors() {
+        let err = parse_template("WHERE LIKE ${?x}", Span::call_site()).unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "`${?...}` must have an operand on the left of `LIKE`, but there is none."
+            ),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_flush_word_operator_without_an_operand_errors() {
+        let err = parse_template("WHERE LIKE${?x}", Span::call_site()).unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "`${?...}` must have an operand on the left of `LIKE`, but there is none."
+            ),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_bare_not_like_without_an_operand_errors() {
+        let err = parse_template("WHERE NOT LIKE ${?x}", Span::call_site()).unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "`${?...}` must have an operand on the left of `LIKE`, but there is none."
+            ),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_symbol_operator_without_an_operand_errors() {
+        let err = parse_template("WHERE = ${?x}", Span::call_site()).unwrap_err();
+        assert!(
+            err.message.starts_with(
+                "`${?...}` must have an operand on the left of `=`, but there is none."
+            ),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn multi_char_symbol_operators_without_an_operand_error() {
+        // Each of these has a shorter operator as its own suffix (`=` inside
+        // `>=`, `>` inside `<>`): only the longest match may judge the
+        // operand, or the leftover half of the operator passes as one.
+        for (template, op) in [
+            ("WHERE <> ${?x}", "<>"),
+            ("WHERE != ${?x}", "!="),
+            ("WHERE >= ${?x}", ">="),
+            ("WHERE <= ${?x}", "<="),
+            ("WHERE NOT <> ${?x}", "<>"),
+        ] {
+            let err = parse_template(template, Span::call_site()).unwrap_err();
+            assert!(
+                err.message.starts_with(&format!(
+                    "`${{?...}}` must have an operand on the left of `{op}`, but there is \
+                     none."
+                )),
+                "{template}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn multi_char_symbol_operators_with_an_operand_pass() {
+        for template in [
+            "WHERE a <> ${?x}",
+            "WHERE a != ${?x}",
+            "WHERE a >= ${?x}",
+            "WHERE a <= ${?x}",
+        ] {
+            parse_template(template, Span::call_site()).unwrap();
+        }
     }
 }

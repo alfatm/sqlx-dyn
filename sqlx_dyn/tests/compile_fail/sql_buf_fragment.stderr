@@ -1,0 +1,5 @@
+error: `#{...}` is not allowed in `sql_buf!`: a buffer is a piece of a statement, and a fragment belongs in the query template that places the piece.
+ --> tests/compile_fail/sql_buf_fragment.rs:7:22
+  |
+7 |     let _ = sql_buf!("kind = ${v} AND #{sql_fragment!(\"ORDER BY id\")}");
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -944,6 +944,9 @@ fn having_survives_when_the_where_predicate_drops() {
     );
 }
 
+// A `;` template assembles correct SQL but cannot execute: PostgreSQL will not
+// prepare more than one command, and sqlx uses the extended protocol. These
+// tests pin the text bookkeeping, not a runnable query.
 #[test]
 fn two_statements_each_get_their_own_where() {
     let a: Option<i64> = Some(1);
@@ -1029,6 +1032,35 @@ fn a_column_ending_in_like_is_not_a_like_operator() {
     assert_eq!(
         query!("SELECT * FROM t WHERE dislike_count = ${?x}").sql(),
         "SELECT * FROM t WHERE dislike_count = $1"
+    );
+}
+
+#[test]
+fn a_word_operator_flush_against_the_marker_keeps_its_space() {
+    // Regression: `before` kept a trailing space but never added one, so
+    // `LIKE${?x}` emitted `LIKE$1` — which PostgreSQL rejects with a syntax
+    // error, unlike the symbol operators, where `a =$1` parses fine.
+    let x: Option<&str> = Some("a%");
+    assert_eq!(
+        query!("SELECT * FROM t WHERE a LIKE${?x}").sql(),
+        "SELECT * FROM t WHERE a LIKE $1"
+    );
+    let y: Option<&str> = Some("a%");
+    assert_eq!(
+        query!("SELECT * FROM t WHERE a NOT ILIKE${?y}").sql(),
+        "SELECT * FROM t WHERE a NOT ILIKE $1"
+    );
+    // A space the author wrote is still not doubled.
+    let z: Option<&str> = Some("a%");
+    assert_eq!(
+        query!("SELECT * FROM t WHERE a LIKE ${?z}").sql(),
+        "SELECT * FROM t WHERE a LIKE $1"
+    );
+    // Symbol operators gain nothing: `=$1` is valid and stays as written.
+    let w: Option<i32> = Some(1);
+    assert_eq!(
+        query!("SELECT * FROM t WHERE a =${?w}").sql(),
+        "SELECT * FROM t WHERE a =$1"
     );
 }
 

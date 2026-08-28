@@ -41,10 +41,14 @@
 //!
 //! `#{expr}` **is** SQL text, which is why it is restricted to
 //! [`SqlFragmentLike`]. That trait is **sealed** — implemented for
-//! [`SqlFragment`] and references to it, and impossible to implement
-//! downstream — and a [`SqlFragment`] is built either from a `&'static str` or,
-//! for a name known only at runtime, through the checked
-//! [`SqlFragment::identifier`]. Hence `#{user_input}` does not compile:
+//! [`SqlFragment`], [`SqlParts`] and references to them, and impossible to
+//! implement downstream — and a [`SqlFragment`] is built either from a
+//! `&'static str` or, for a name known only at runtime, through the checked
+//! [`SqlFragment::identifier`]. [`SqlParts`] carries SQL generated while the
+//! query runs and is therefore the deliberate boundary among the three: it
+//! validates that its segments and values pair up, and nothing about the SQL
+//! itself, which does not exist until then. Hence `#{user_input}` does not
+//! compile:
 //!
 //! ```compile_fail
 //! # use sqlx_dyn::query;
@@ -85,6 +89,11 @@
 //! may read, so an attacker-chosen schema must still be checked against what the
 //! request is allowed to reach.
 //!
+//! [`splice`](DynQuery::splice) is the other validating one. It takes SQL
+//! generated at run time, checks it by the same rules
+//! [`sql_fragment!`] applies, and refuses it otherwise — see
+//! [Generated SQL](#generated-sql).
+//!
 //! Two deliberate paths remain, by design:
 //!
 //! - `str::leak` (and `Box::leak`) create a `&'static str` from a `String` in
@@ -114,6 +123,85 @@
 //! let q = query!("SELECT * FROM users ORDER BY #{order}");
 //! assert_eq!(q.sql(), "SELECT * FROM users ORDER BY name ASC");
 //! ```
+//!
+//! # Generated SQL
+//!
+//! A fragment is a `&'static str` and a bind is a single value, so neither can
+//! carry SQL that is *assembled while the query runs* — a filter tree walked
+//! from a request, whose text and whose number of values are both the caller's.
+//! That used to leave [`builder_mut`](DynQuery::builder_mut), which validates
+//! nothing.
+//!
+//! There are two routes, and both apply the same checks. [`SqlParts`] puts the
+//! SQL in a `#{...}` marker, so it stands where it belongs and the template keeps
+//! whatever follows:
+//!
+//! ```
+//! # use sqlx_dyn::{query, SpliceMode, SqlParts, SpliceBind};
+//! # use sqlx::{Postgres, QueryBuilder};
+//! # struct V(i64);
+//! # impl SpliceBind for V {
+//! #     fn bind_to(&self, b: &mut QueryBuilder<Postgres>) { b.push_bind(self.0); }
+//! # }
+//! # fn main() -> Result<(), sqlx_dyn::SpliceError> {
+//! let segments = [" AND (n > ", ")"];
+//! let values = [V(3)];
+//! let filter = SqlParts::new_in(&segments, &values, SpliceMode::Continuation)?;
+//!
+//! let limit = 50i64;
+//! let q = query!("SELECT id FROM t WHERE kind = 'x' #{filter} ORDER BY id LIMIT ${limit}");
+//! assert_eq!(
+//!     q.sql(),
+//!     "SELECT id FROM t WHERE kind = 'x'  AND (n > $1) ORDER BY id LIMIT $2"
+//! );
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`SqlParts::new`] scans what it is given and refuses SQL that would reach out
+//! of the marker — an unclosed literal, an unterminated comment, a bracket the
+//! template opened, a seam falling inside a literal. The text does not exist until
+//! it runs, so the check is a run-time one returning
+//! [`SpliceError`], but it is a check: a rejected segment list never becomes a
+//! marker. What it cannot see is the `${?...}` bookkeeping, so the constraints in
+//! [Fragments and optional predicates](#fragments-and-optional-predicates) apply
+//! to it unchanged.
+//!
+//! [`splice`](DynQuery::splice) is the other route, with the same validation. It
+//! appends after the whole template rather than standing in it, which means
+//! anything that must follow the SQL has to be appended too. Prefer it when the
+//! SQL goes at the end:
+//!
+//! ```
+//! # use sqlx_dyn::{query, SpliceError};
+//! # fn main() -> Result<(), SpliceError> {
+//! let kind = "doc";
+//! let mut q = query!("SELECT id FROM t WHERE kind = ${kind} AND ");
+//! q.splice(&["n > ", " AND label = ", ""], &[3, 7])?;
+//! assert_eq!(
+//!     q.sql(),
+//!     "SELECT id FROM t WHERE kind = $1 AND n > $2 AND label = $3"
+//! );
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! There is no marker character, so nothing has to be chosen so as not to occur
+//! in the SQL around it, and nothing can be smuggled through a bind value: the
+//! segment count *is* the bind count plus one, checked before anything is
+//! written.
+//!
+//! Every rule [`sql_fragment!`] enforces is enforced here, on the
+//! concatenation — an unterminated comment, an unclosed literal, no SQL at all,
+//! a leading `AND`/`OR`, brackets that do not close. One further rule applies
+//! that only a segmented splice can break: a seam must not fall inside a literal
+//! or a comment, where the `$n` would be written as characters while the value is
+//! still sent as a parameter. [`SpliceError`] documents each and what it
+//! prevents.
+//!
+//! Values that share one type go through [`splice`](DynQuery::splice); a list of
+//! mixed types — what a generated filter usually is — implements [`SpliceBind`]
+//! and goes through [`splice_with`](DynQuery::splice_with).
 //!
 //! # Optional predicates
 //!
@@ -461,9 +549,11 @@
 mod fragment;
 mod optional;
 mod query;
+mod splice;
 
-pub use fragment::{SqlFragment, SqlFragmentLike};
+pub use fragment::{SqlFragment, SqlFragmentLike, SqlParts};
 pub use query::{DynQuery, DynQueryAs, DynQueryScalar};
+pub use splice::{SpliceBind, SpliceError, SpliceMode};
 
 pub use sqlx_dyn_macros::{query, query_as, query_scalar, sql_fragment};
 

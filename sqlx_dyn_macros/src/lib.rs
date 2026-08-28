@@ -2,10 +2,11 @@
 
 mod parse;
 
-use parse::{parse_template, FragmentLex, Part};
+use parse::{parse_template, Part};
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
+use sqlx_dyn_lex::FragmentLex;
 use syn::parse::{Parse, ParseStream};
 use syn::{Expr, LitStr, Token, Type};
 
@@ -242,15 +243,22 @@ fn expand(template: &LitStr, construct: TokenStream2) -> TokenStream2 {
                 }),
                 Err(err) => return err,
             },
+            // `push_to` rather than pushing `as_sql()`: a fragment may carry bind
+            // parameters between its pieces (`SqlParts`), and only the value itself
+            // knows where they go.
             Part::Fragment(src, span) => match parse_expr(src, *span, "#{...}") {
-                Ok(expr) => {
-                    let sql = quote! { ::sqlx_dyn::SqlFragmentLike::as_sql(&#expr) };
-                    statements.push(if has_optional {
-                        quote! { __sqlx_dyn_preds.builder().push(#sql); }
-                    } else {
-                        quote! { __sqlx_dyn_builder.push(#sql); }
-                    })
-                }
+                Ok(expr) => statements.push(if has_optional {
+                    quote! {
+                        ::sqlx_dyn::SqlFragmentLike::push_to(
+                            &#expr,
+                            __sqlx_dyn_preds.builder(),
+                        );
+                    }
+                } else {
+                    quote! {
+                        ::sqlx_dyn::SqlFragmentLike::push_to(&#expr, &mut __sqlx_dyn_builder);
+                    }
+                }),
                 Err(err) => return err,
             },
             Part::Joined {

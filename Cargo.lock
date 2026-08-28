@@ -2267,6 +2267,7 @@ name = "sqlx_dyn"
 version = "0.1.5"
 dependencies = [
  "sqlx",
+ "sqlx_dyn_lex",
  "sqlx_dyn_macros",
  "testcontainers-modules",
  "tokio",
@@ -2274,11 +2275,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlx_dyn_lex"
+version = "0.1.5"
+
+[[package]]
 name = "sqlx_dyn_macros"
 version = "0.1.5"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sqlx_dyn_lex",
  "syn 3.0.3",
 ]
 

@@ -11,6 +11,10 @@
 
 use std::borrow::Cow;
 
+use sqlx::{Postgres, QueryBuilder};
+
+use crate::{SpliceBind, SpliceError, SpliceMode};
+
 /// A SQL fragment: text interpolated as SQL *syntax*.
 ///
 /// ```
@@ -157,7 +161,16 @@ impl SqlFragment {
 /// "SQL injection protection model" section for where the guarantee actually
 /// stands.
 pub trait SqlFragmentLike: sealed::Sealed {
-    fn as_sql(&self) -> &str;
+    /// Emit this onto `builder`, text and bind parameters alike.
+    ///
+    /// The only method, so that a `#{...}` marker can stand for SQL that binds
+    /// values as well as for SQL that does not. A plain fragment pushes its text
+    /// and nothing else; [`SqlParts`] alternates its segments with its values.
+    ///
+    /// There is deliberately no accessor returning the text as one string: for a
+    /// value carrying binds that string does not exist, because the parameters
+    /// sit between its pieces.
+    fn push_to(&self, builder: &mut QueryBuilder<Postgres>);
 }
 
 /// Private supertrait: downstream crates cannot name it, so they cannot
@@ -165,18 +178,166 @@ pub trait SqlFragmentLike: sealed::Sealed {
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::SqlFragment {}
+    impl<B: super::SpliceBind> Sealed for super::SqlParts<'_, B> {}
     impl<T: Sealed + ?Sized> Sealed for &T {}
 }
 
 impl SqlFragmentLike for SqlFragment {
-    fn as_sql(&self) -> &str {
-        &self.0
+    fn push_to(&self, builder: &mut QueryBuilder<Postgres>) {
+        builder.push(self.0.as_ref());
     }
 }
 
 impl<T: SqlFragmentLike + ?Sized> SqlFragmentLike for &T {
-    fn as_sql(&self) -> &str {
-        (**self).as_sql()
+    fn push_to(&self, builder: &mut QueryBuilder<Postgres>) {
+        (**self).push_to(builder);
+    }
+}
+
+/// Runtime-generated SQL in a `#{...}` marker: the text between its values, and
+/// the values.
+///
+/// A [`SqlFragment`] is a `&'static str`, so it cannot carry SQL assembled while
+/// the query runs — a filter tree walked from a request, whose text *and* whose
+/// number of values are both decided then. Such SQL previously had to be appended
+/// after the whole template with [`splice`](crate::DynQuery::splice), which put it
+/// at the end whether or not that is where it belonged, and dragged everything
+/// that had to follow it out of the template too.
+///
+/// This is the same segments-and-values pair that `splice` takes, borrowed rather
+/// than owned, so a marker can stand where the SQL actually goes:
+///
+/// ```
+/// use sqlx_dyn::{query, SpliceMode, SqlParts, SpliceBind};
+/// use sqlx::{Postgres, QueryBuilder};
+///
+/// # struct Value(i64);
+/// # impl SpliceBind for Value {
+/// #     fn bind_to(&self, b: &mut QueryBuilder<Postgres>) { b.push_bind(self.0); }
+/// # }
+/// // What a filter serializer produces: the SQL between the values, and the values.
+/// let segments = [" AND (n > ", " AND m < ", ")"];
+/// let values = [Value(3), Value(9)];
+/// let filter = SqlParts::new_in(&segments, &values, SpliceMode::Continuation)?;
+///
+/// let limit = 50i64;
+/// let q = query!(
+///     "SELECT id FROM t WHERE kind = 'x' #{filter} ORDER BY id LIMIT ${limit}"
+/// );
+/// assert_eq!(
+///     q.sql(),
+///     "SELECT id FROM t WHERE kind = 'x'  AND (n > $1 AND m < $2) ORDER BY id LIMIT $3"
+/// );
+/// # Ok::<_, sqlx_dyn::SpliceError>(())
+/// ```
+///
+/// Note where the `LIMIT` is: in the template, numbered after the filter's values,
+/// with nothing appended by hand.
+///
+/// # What is checked
+///
+/// The same rules [`splice`](crate::DynQuery::splice) applies, by the same scan:
+/// the segments-and-values pair reaches the query either way, so it clears the
+/// same checks whichever route it takes. [`Self::new`] returns the same
+/// [`SpliceError`](crate::SpliceError) `splice` would:
+///
+/// - `segments.len() == binds.len() + 1`, the invariant the type exists for — a
+///   mismatch would bind the wrong value to every parameter after it;
+/// - no unclosed literal or unterminated comment, either of which runs past the
+///   marker and swallows the template text after it;
+/// - brackets balance within the splice, so it cannot close one the template
+///   opened;
+/// - every seam falls in SQL text, not inside a literal or a comment, where the
+///   `$n` would be written as characters while the value is still sent as a
+///   parameter;
+/// - it contributes SQL and does not lead with `AND`/`OR` — the two rules
+///   [`SpliceMode`](crate::SpliceMode) relaxes, for which use
+///   [`Self::new_in`].
+///
+/// So this is *not* the marked-not-enforced boundary [`SqlFragment::new`] is: the
+/// text is checked, and a rejected segment list never becomes a marker. What
+/// cannot be checked is what no scan can see — whether the SQL means what the
+/// generator intended.
+///
+/// Like any `#{...}`, this is opaque to the `${?...}` bookkeeping: see the
+/// crate-level "Fragments and optional predicates" section, whose constraints
+/// apply here unchanged.
+#[derive(Debug, Clone, Copy)]
+pub struct SqlParts<'a, B> {
+    segments: &'a [&'a str],
+    binds: &'a [B],
+}
+
+impl<'a, B: SpliceBind> SqlParts<'a, B> {
+    /// The SQL between the values, and the values, checked as a predicate.
+    ///
+    /// [`SpliceMode::Predicate`](crate::SpliceMode::Predicate), so the marker must
+    /// stand as a predicate in its own right: it contributes SQL and does not lead
+    /// with `AND`/`OR`. For a filter that continues a clause the template has
+    /// already filled, use [`new_in`](Self::new_in) with
+    /// [`Continuation`](crate::SpliceMode::Continuation).
+    ///
+    /// Errors rather than panicking, since the two lists usually come from a
+    /// generator driven by request data — see [`SpliceError`](crate::SpliceError)
+    /// for what each refusal means.
+    pub fn new(segments: &'a [&'a str], binds: &'a [B]) -> Result<Self, SpliceError> {
+        Self::new_in(segments, binds, SpliceMode::default())
+    }
+
+    /// The SQL between the values, and the values, checked in a given mode.
+    ///
+    /// [`new`](Self::new) is this with
+    /// [`SpliceMode::Predicate`](crate::SpliceMode::Predicate). Pass
+    /// [`Continuation`](crate::SpliceMode::Continuation) when the marker follows a
+    /// predicate the template always writes — the generated-filter shape, where a
+    /// leading `AND` is required and an empty filter is a no-op.
+    ///
+    /// ```
+    /// use sqlx_dyn::{query, SpliceBind, SpliceMode, SqlParts};
+    /// use sqlx::{Postgres, QueryBuilder};
+    ///
+    /// # struct V(i64);
+    /// # impl SpliceBind for V {
+    /// #     fn bind_to(&self, b: &mut QueryBuilder<Postgres>) { b.push_bind(self.0); }
+    /// # }
+    /// // A filter joining onto a predicate the template always writes.
+    /// let segments = [" AND (n > ", ")"];
+    /// let values = [V(3)];
+    /// let filter = SqlParts::new_in(&segments, &values, SpliceMode::Continuation)?;
+    ///
+    /// let q = query!("SELECT id FROM t WHERE kind = 'x' #{filter}");
+    /// assert_eq!(q.sql(), "SELECT id FROM t WHERE kind = 'x'  AND (n > $1)");
+    ///
+    /// // No filter at all is a no-op here, not a bare clause.
+    /// let none = SqlParts::new_in(&[""], &[] as &[V], SpliceMode::Continuation)?;
+    /// let q = query!("SELECT id FROM t WHERE kind = 'x' #{none}");
+    /// assert_eq!(q.sql(), "SELECT id FROM t WHERE kind = 'x' ");
+    /// # Ok::<_, sqlx_dyn::SpliceError>(())
+    /// ```
+    pub fn new_in(
+        segments: &'a [&'a str],
+        binds: &'a [B],
+        mode: SpliceMode,
+    ) -> Result<Self, SpliceError> {
+        crate::splice::validate(segments, binds.len(), mode)?;
+        Ok(Self { segments, binds })
+    }
+
+    /// Whether this contributes no SQL and binds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.binds.is_empty() && self.segments.iter().all(|s| s.is_empty())
+    }
+}
+
+impl<B: SpliceBind> SqlFragmentLike for SqlParts<'_, B> {
+    fn push_to(&self, builder: &mut QueryBuilder<Postgres>) {
+        // `new` established that there is exactly one more segment than values, so
+        // the zip covers every value and the last segment closes the run.
+        for (segment, bind) in self.segments.iter().zip(self.binds) {
+            builder.push(*segment);
+            bind.bind_to(builder);
+        }
+        builder.push(self.segments[self.segments.len() - 1]);
     }
 }
 
@@ -292,7 +453,11 @@ mod tests {
     #[test]
     fn fragment_like_reaches_through_reference() {
         const F: SqlFragment = SqlFragment::new("x IS NULL");
-        assert_eq!(SqlFragmentLike::as_sql(&F), "x IS NULL");
-        assert_eq!(SqlFragmentLike::as_sql(&&F), "x IS NULL");
+        let mut one = QueryBuilder::<Postgres>::new("");
+        SqlFragmentLike::push_to(&F, &mut one);
+        let mut two = QueryBuilder::<Postgres>::new("");
+        SqlFragmentLike::push_to(&&F, &mut two);
+        assert_eq!(one.sql(), "x IS NULL");
+        assert_eq!(two.sql(), "x IS NULL");
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "sqlx_dyn_lex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared SQL fragment lexer for the sqlx_dyn crate"
+repository = "https://github.com/alfatm/sqlx-dyn"
+readme = "../README.md"
+keywords = ["sqlx", "postgres", "query-builder", "internal"]
+categories = ["database", "development-tools"]
+
+[dependencies]

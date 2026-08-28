@@ -1,19 +1,21 @@
 error[E0277]: the trait bound `Evil: sqlx_dyn::fragment::sealed::Sealed` is not satisfied
- --> tests/compile_fail/downstream_fragment_impl.rs:8:26
+ --> tests/compile_fail/downstream_fragment_impl.rs:9:26
   |
-8 | impl SqlFragmentLike for Evil {
+9 | impl SqlFragmentLike for Evil {
   |                          ^^^^ unsatisfied trait bound
   |
 help: the trait `sqlx_dyn::fragment::sealed::Sealed` is not implemented for `Evil`
- --> tests/compile_fail/downstream_fragment_impl.rs:6:1
+ --> tests/compile_fail/downstream_fragment_impl.rs:7:1
   |
-6 | struct Evil(String);
+7 | struct Evil(String);
   | ^^^^^^^^^^^
 help: the following other types implement trait `sqlx_dyn::fragment::sealed::Sealed`
  --> src/fragment.rs
   |
   |     impl Sealed for super::SqlFragment {}
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlFragment`
+  |     impl<B: super::SpliceBind> Sealed for super::SqlParts<'_, B> {}
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlParts<'_, B>`
   |     impl<T: Sealed + ?Sized> Sealed for &T {}
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&T`
 note: required by a bound in `SqlFragmentLike`
@@ -24,31 +26,35 @@ note: required by a bound in `SqlFragmentLike`
   = note: `SqlFragmentLike` is a "sealed trait", because to implement it you also need to implement `sqlx_dyn::fragment::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
   = help: the following types implement the trait:
             sqlx_dyn::SqlFragment
+            sqlx_dyn::SqlParts<'_, B>
             &T
 
 error[E0277]: the trait bound `Evil: sqlx_dyn::fragment::sealed::Sealed` is not satisfied
-  --> tests/compile_fail/downstream_fragment_impl.rs:16:5
+  --> tests/compile_fail/downstream_fragment_impl.rs:17:5
    |
-16 |     query!("SELECT * FROM users WHERE #{attacker}");
+17 |     query!("SELECT * FROM users WHERE #{attacker}");
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `sqlx_dyn::fragment::sealed::Sealed` is not implemented for `Evil`
-  --> tests/compile_fail/downstream_fragment_impl.rs:6:1
+  --> tests/compile_fail/downstream_fragment_impl.rs:7:1
    |
- 6 | struct Evil(String);
+ 7 | struct Evil(String);
    | ^^^^^^^^^^^
 help: the following other types implement trait `sqlx_dyn::fragment::sealed::Sealed`
   --> src/fragment.rs
    |
    |     impl Sealed for super::SqlFragment {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlFragment`
+   |     impl<B: super::SpliceBind> Sealed for super::SqlParts<'_, B> {}
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SqlParts<'_, B>`
    |     impl<T: Sealed + ?Sized> Sealed for &T {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&T`
-note: required by a bound in `as_sql`
+note: required by a bound in `push_to`
   --> src/fragment.rs
    |
    | pub trait SqlFragmentLike: sealed::Sealed {
-   |                            ^^^^^^^^^^^^^^ required by this bound in `SqlFragmentLike::as_sql`
-   |     fn as_sql(&self) -> &str;
-   |        ------ required by a bound in this associated function
+   |                            ^^^^^^^^^^^^^^ required by this bound in `SqlFragmentLike::push_to`
+...
+   |     fn push_to(&self, builder: &mut QueryBuilder<Postgres>);
+   |        ------- required by a bound in this associated function
    = note: this error originates in the macro `query` (in Nightly builds, run with -Z macro-backtrace for more info)

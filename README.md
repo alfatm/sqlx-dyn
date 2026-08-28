@@ -57,7 +57,8 @@ parameters.
 | ---------- | ------------------ | --------------------------- | --------------- |
 | `${expr}`  | bind parameter     | anything `Encode + Type`    | ✅ safe         |
 | `${?expr}` | optional predicate | `Option<T>`                 | ✅ safe         |
-| `#{expr}`  | SQL text           | `SqlFragment` only (sealed) | ⚠️ SQL text     |
+| `#{expr}`  | SQL text           | `SqlFragment` (sealed)      | ⚠️ SQL text     |
+| `#{expr}`  | SQL text + binds   | `SqlParts` (sealed)         | ⚠️ SQL text     |
 
 - Parameter numbering (`$1`, `$2`, …) is done by `QueryBuilder`; this crate
   never generates a `$N` itself, so splicing in a fragment never shifts your
@@ -66,6 +67,10 @@ parameters.
   fragment is built from a `&'static str`, so `#{user_input}` is a
   compile error, not a convention. Two deliberate paths out — `str::leak` and
   `builder_mut()` — are visible at the call site; treat them like `unsafe`.
+- SQL *generated* at runtime — a filter tree, whose text and whose number of
+  values are both decided by the request — goes through `SqlParts` in a marker
+  or `splice` at the end. Both take the SQL between the values, bind one per
+  seam, and run the same checks, so neither is one of those two paths.
 - A name known only at runtime — a schema, table or column, none of which can
   be a bind parameter — goes through `SqlFragment::identifier`, which accepts
   only a bare identifier and emits it quoted, and returns `None` otherwise.
@@ -86,6 +91,69 @@ assert_eq!(q.sql(), r#"SELECT data FROM "workspace-42".record WHERE _id = $1"#);
 // Anything that is not a single name is refused, so there is nothing to splice.
 assert!(SqlFragment::identifier(r#"t" UNION SELECT password FROM users --"#).is_none());
 ```
+
+## Generated SQL
+
+A fragment is `&'static str` and a bind is one value, so neither can carry SQL
+assembled while the query runs. `splice` takes that SQL as the text *between*
+its values — one more segment than there are binds — and pushes them
+alternately, so nothing has to choose a marker character or count `$n`:
+
+```rust
+use sqlx_dyn::{query, SpliceError};
+
+fn build(kind: &str, min: i32, label: i32) -> Result<String, SpliceError> {
+    let mut q = query!("SELECT id FROM t WHERE kind = ${kind} AND ");
+    q.splice(&["n > ", " AND label = ", ""], &[min, label])?;
+    q.builder_mut().push(" ORDER BY id");
+    Ok(q.sql())
+}
+// SELECT id FROM t WHERE kind = $1 AND n > $2 AND label = $3 ORDER BY id
+```
+
+Every rule `sql_fragment!` enforces is enforced here, on the concatenation:
+unterminated comment, unclosed literal, contributes nothing, a leading
+`AND`/`OR`, brackets that do not close. One more applies that only a segmented
+splice can break — a seam must not land inside a literal or a comment, where its
+`$n` would be characters while the value is still sent as a parameter. Nothing
+reaches the query unless every check passes.
+
+Values of one type go through `splice`; a list of mixed types — the usual shape
+of a generated filter — implements `SpliceBind` and goes through `splice_with`.
+
+Two of those rules depend on what the splice is *for*, and the segments cannot
+say. SQL appended to a clause the template has already filled — `WHERE kind = 'x'`
+plus a filter written as `" AND (...)"` — *must* lead with `AND`, and may be empty
+when there is no filter. Say so with `SpliceMode::Continuation`; the other rules
+hold either way.
+
+`splice` appends, so anything that must follow the generated SQL has to be
+appended too — the `ORDER BY` above. `SqlParts` is the same pair of lists behind
+a `#{...}` marker, so it stands where the SQL belongs and the template keeps its
+tail:
+
+```rust
+use sqlx_dyn::{query, SpliceBind, SpliceError, SpliceMode, SqlParts};
+use sqlx::{Postgres, QueryBuilder};
+
+struct Value(i64);
+impl SpliceBind for Value {
+    fn bind_to(&self, b: &mut QueryBuilder<Postgres>) { b.push_bind(self.0); }
+}
+
+fn build(limit: i64) -> Result<String, SpliceError> {
+    let segments = [" AND (n > ", ")"];
+    let values = [Value(3)];
+    let filter = SqlParts::new_in(&segments, &values, SpliceMode::Continuation)?;
+
+    Ok(query!("SELECT id FROM t WHERE kind = 'x' #{filter} ORDER BY id LIMIT ${limit}").sql())
+}
+// SELECT id FROM t WHERE kind = 'x'  AND (n > $1) ORDER BY id LIMIT $2
+```
+
+`SqlParts::new` checks what `splice` checks and returns the same `SpliceError`,
+so the marker route is not the cheaper one — a segment list that would reach out
+of the marker never becomes one.
 
 ## Optional predicates
 

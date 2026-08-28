@@ -1,5 +1,5 @@
 [workspace]
-members = ["sqlx_dyn", "sqlx_dyn_macros"]
+members = ["sqlx_dyn", "sqlx_dyn_lex", "sqlx_dyn_macros"]
 resolver = "2"
 
 [workspace.package]

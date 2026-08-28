@@ -11,8 +11,8 @@ categories = ["database", "development-tools"]
 
 [dependencies]
 sqlx.workspace = true
-sqlx_dyn_lex = { path = "../sqlx_dyn_lex", version = "0.1.5" }
-sqlx_dyn_macros = { path = "../sqlx_dyn_macros", version = "0.1.5" }
+sqlx_dyn_lex = { path = "../sqlx_dyn_lex", version = "0.2.0" }
+sqlx_dyn_macros = { path = "../sqlx_dyn_macros", version = "0.2.0" }
 
 [features]
 # End-to-end tests against a real PostgreSQL in Docker. Off by default so
